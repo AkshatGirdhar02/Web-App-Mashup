@@ -52,9 +52,30 @@ def mix(files, seconds, fade):
 LIBRARY = Path(__file__).with_name("goldberg.zip")
 
 
-def load_tracks(keys):
+ORIGINALS = LIBRARY.with_name("playlists.zip")
+PLAYLISTS = {
+    "Bollywood Dance": ["Neon Baraat", "Marigold Lights", "Disco Rickshaw"],
+    "Bollywood Romance": ["Monsoon Letters", "Saffron Sky", "Last Train Home"],
+    "Punjabi Bhangra": ["Dhol Street", "Fields of Gold", "Chimta Club"],
+}
+PIANO = "Bach · Goldberg Variations"
+ALL = "All nine originals"
+
+
+def catalog(playlist):
+    if playlist == PIANO:
+        with zipfile.ZipFile(LIBRARY) as archive:
+            sources = json.loads(archive.read("sources.json"))
+        return LIBRARY, {("Aria" if k == "0" else f"Variation {k}"): (k, url)
+                         for k, url in sources.items()}
+    titles = [name for group in PLAYLISTS.values() for name in group]
+    return ORIGINALS, {title: (str(i), None) for i, title in enumerate(titles)
+                       if playlist == ALL or title in PLAYLISTS[playlist]}
+
+
+def load_tracks(keys, library=LIBRARY):
     tracks = []
-    with zipfile.ZipFile(LIBRARY) as archive:
+    with zipfile.ZipFile(library) as archive:
         for key in keys:
             clip = io.BytesIO(archive.read(key + ".mp3"))
             clip.name = key + ".mp3"
@@ -64,41 +85,61 @@ def load_tracks(keys):
 
 
 def automatic_tab(st):
-    st.subheader("Bach · Goldberg Variations")
+    playlist = st.selectbox("Playlist", [*PLAYLISTS, ALL, PIANO])
     try:
-        with zipfile.ZipFile(LIBRARY) as archive:
-            sources = json.loads(archive.read("sources.json"))
+        library, tracks = catalog(playlist)
+        titles = list(tracks)
+        if playlist == PIANO:
+            st.caption("Piano by Kimiko Ishizaka · [Open Goldberg Variations](https://commons.wikimedia.org/wiki/Category:Audio_files_of_the_Open_Goldberg_Variations) · [CC0](https://creativecommons.org/publicdomain/zero/1.0/)")
+        else:
+            st.caption("Original AI-generated instrumentals · 30 seconds each")
+        preview = st.selectbox("Listen before mixing", titles, key="listen_" + playlist)
+        st.audio(load_tracks([tracks[preview][0]], library)[0].getvalue(), format="audio/mpeg")
     except (OSError, KeyError, ValueError, zipfile.BadZipFile):
-        st.error("The piano library is unavailable. You can still use Upload & mix.")
+        st.error("This playlist is unavailable. Try another playlist or Upload & mix.")
         return
-    st.write(f"Shuffle {len(sources)} piano excerpts performed by Kimiko Ishizaka. Each mix uses a fresh selection without repeats.")
-    a, b, c = st.columns(3)
-    count = a.slider("Tracks", 2, min(12, len(sources)), 4, key="auto_count")
-    seconds = b.slider("Seconds per track", 5, 30, 15, 5, key="auto_length")
-    fade = c.slider("Crossfade (seconds)", 0.0, 2.0, 1.0, 0.5, key="auto_fade")
+
+    maximum = min(12, len(titles))
+    mode = st.radio("Track selection", ["Choose tracks", "Shuffle"], horizontal=True)
+    if mode == "Choose tracks":
+        chosen = st.multiselect("Mix order", titles, default=titles[:min(4, maximum)],
+                                max_selections=maximum, key="order_" + playlist,
+                                help="Remove tracks with × and add them in the order you want.")
+        count = len(chosen)
+        st.caption("The mix follows your selection from left to right. Previewing a track does not change this order.")
+    else:
+        count = st.slider("Tracks", 2, maximum, min(4, maximum), key="count_" + playlist)
+        chosen = []
+        st.caption("Each mix draws a random selection without repeats.")
+    a, b = st.columns(2)
+    seconds = a.slider("Seconds per track", 5, 30, 15, 5, key="auto_length")
+    fade = b.slider("Crossfade (seconds)", 0.0, 2.0, 1.0, 0.5, key="auto_fade")
+    if count < 2:
+        st.info("Select at least two tracks to mix.")
+        return
     duration = count * seconds - (count - 1) * fade
     st.caption(f"Estimated duration · {duration:g} seconds")
-    settings = (count, seconds, fade)
+    settings = (playlist, mode, tuple(chosen), count, seconds, fade)
     if st.button("Generate mashup", type="primary"):
-        keys = random.sample(list(sources), count)
+        order = chosen or random.sample(titles, count)
         try:
-            with st.spinner("Mixing piano excerpts…"):
-                result = mix(load_tracks(keys), seconds, fade)
+            with st.spinner("Mixing tracks…"):
+                result = mix(load_tracks([tracks[t][0] for t in order], library), seconds, fade)
         except (OSError, KeyError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError):
             st.error("Could not create this mix. Try fewer tracks or check the FFmpeg installation.")
             return
-        st.session_state["auto_mix"] = (settings, keys, result)
+        st.session_state["auto_mix"] = (settings, order, result)
     saved = st.session_state.get("auto_mix")
     if saved and saved[0] == settings:
-        _, keys, result = saved
+        _, order, result = saved
+        st.write(" → ".join(order))
         st.audio(result, format="audio/mpeg")
-        st.download_button("Download mashup MP3", result, "Goldberg-mashup.mp3",
+        st.download_button("Download mashup MP3", result, "Mashup.mp3",
                            "audio/mpeg", on_click="ignore")
-        with st.expander("Track list and sources"):
-            for i, key in enumerate(keys):
-                title = "Aria" if key == "0" else f"Variation {key}"
-                st.markdown(f"{i+1}. [{title}]({sources[key]})")
-    st.caption("J. S. Bach, BWV 988 · [Open Goldberg Variations](https://commons.wikimedia.org/wiki/Category:Audio_files_of_the_Open_Goldberg_Variations) · [CC0](https://creativecommons.org/publicdomain/zero/1.0/)")
+        if playlist == PIANO:
+            with st.expander("Track sources"):
+                for i, title in enumerate(order):
+                    st.markdown(f"{i+1}. [{title}]({tracks[title][1]})")
 
 
 def main():
