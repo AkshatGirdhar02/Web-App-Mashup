@@ -23,6 +23,7 @@ def mix(files, seconds, fade):
         root = Path(folder)
         source = root / "source"
         inputs, filters = [], []
+        remaining = 1200.0
         for i, upload in enumerate(files):
             fmt = FORMATS.get(Path(upload.name).suffix.lower().lstrip("."))
             if not fmt:
@@ -31,12 +32,15 @@ def mix(files, seconds, fade):
             clip = root / f"{i}.pcm"
             try:
                 run_audio(["-protocol_whitelist", "file", "-f", fmt, "-i", str(source),
-                           "-map", "0:a:0", "-t", str(seconds), "-ac", "2",
+                           "-map", "0:a:0", "-t", str(seconds if seconds is not None else remaining + 1), "-ac", "2",
                            "-ar", "44100", "-f", "s16le", str(clip)])
             except subprocess.CalledProcessError:
                 raise ValueError(f"Could not read audio from file {i + 1}. Try another file.") from None
             if clip.stat().st_size < 176400 * max(0.1, 2 * fade):
                 raise ValueError(f"File {i + 1} is too short. Reduce the crossfade or use a longer clip.")
+            remaining -= clip.stat().st_size / 176400
+            if remaining < 0:
+                raise ValueError("Full tracks exceed 20 minutes. Remove a track or switch to excerpts.")
             inputs.extend(["-f", "s16le", "-ar", "44100", "-ac", "2", "-i", str(clip)])
             if i:
                 previous = "0:a" if i == 1 else f"mix{i - 1}"
@@ -84,62 +88,127 @@ def load_tracks(keys, library=LIBRARY):
     return tracks
 
 
+FULL = LIBRARY.with_name("fulltracks.zip")
+EVERYTHING = "All playlists"
+SONGS = "Full recordings"
+
+
+def collection(group):
+    tracks = {}
+    if group in (EVERYTHING, SONGS):
+        with zipfile.ZipFile(FULL) as z:
+            for title, (key, url, length, artist) in json.loads(z.read("index.json")).items():
+                tracks[title] = (FULL, key, url, length, artist)
+    for name in [*PLAYLISTS, PIANO]:
+        if group not in (EVERYTHING, name) and not (group == ALL and name != PIANO):
+            continue
+        library, entries = catalog(name)
+        for title, (key, url) in entries.items():
+            artist = "Bach · Kimiko Ishizaka" if name == PIANO else name + " · Original AI instrumental"
+            tracks[title] = (library, key, url, 30, artist)
+    return tracks
+
+
+def track_file(entry):
+    library, key = entry[:2]
+    return load_tracks([key], library)[0] if library else key
+
+
 def automatic_tab(st):
-    playlist = st.selectbox("Playlist", [*PLAYLISTS, ALL, PIANO])
+    group = st.selectbox("Playlist", [EVERYTHING, SONGS, *PLAYLISTS, ALL, PIANO])
     try:
-        library, tracks = catalog(playlist)
-        titles = list(tracks)
-        if playlist == PIANO:
-            st.caption("Piano by Kimiko Ishizaka · [Open Goldberg Variations](https://commons.wikimedia.org/wiki/Category:Audio_files_of_the_Open_Goldberg_Variations) · [CC0](https://creativecommons.org/publicdomain/zero/1.0/)")
-        else:
-            st.caption("Original AI-generated instrumentals · 30 seconds each")
-        preview = st.selectbox("Listen before mixing", titles, key="listen_" + playlist)
-        st.audio(load_tracks([tracks[preview][0]], library)[0].getvalue(), format="audio/mpeg")
+        tracks = collection(group)
     except (OSError, KeyError, ValueError, zipfile.BadZipFile):
-        st.error("This playlist is unavailable. Try another playlist or Upload & mix.")
+        st.error("This library is unavailable. Please choose another playlist.")
+        return
+    if group == EVERYTHING:
+        st.caption("Mix across playlists. The four full recordings include two historical Indian vocals. Other built-in tracks are 30-second excerpts.")
+        with st.expander("Include your own songs"):
+            uploads = st.file_uploader("Add MP3 or WAV files you have permission to use",
+                                       type=["mp3", "wav"], accept_multiple_files=True,
+                                       key="extra_songs")
+            for i, f in enumerate(uploads, 1):
+                tracks[f"Upload {i} · {f.name}"] = (None, f, None, None, "Your upload")
+    elif group == SONGS:
+        st.caption("Four complete recordings. The two Gauhar Jaan performances are historical recordings with audible surface noise.")
+    titles = list(tracks)
+    def label(title):
+        if title not in tracks:
+            return title
+        length = tracks[title][3]
+        duration = f"{round(length)//60}:{round(length)%60:02d}" if length else "Uploaded"
+        return f"{title} · {duration}"
+
+    preview = st.selectbox("Listen before mixing", titles, format_func=label, key="listen_" + group)
+    _, _, url, _, artist = tracks[preview]
+    st.caption(artist + (f" · [Recording source]({url})" if url else ""))
+    try:
+        sample = track_file(tracks[preview])
+        st.audio(sample.getvalue(), format="audio/wav" if sample.name.lower().endswith(".wav") else "audio/mpeg")
+    except (OSError, KeyError, zipfile.BadZipFile):
+        st.error("Could not load this preview. Try a different track.")
         return
 
     maximum = min(12, len(titles))
     mode = st.radio("Track selection", ["Choose tracks", "Shuffle"], horizontal=True)
     if mode == "Choose tracks":
-        chosen = st.multiselect("Mix order", titles, default=titles[:min(4, maximum)],
-                                max_selections=maximum, key="order_" + playlist,
+        order_key = "order_" + group
+        if order_key not in st.session_state:
+            st.session_state[order_key] = titles[:2] if group in (EVERYTHING, SONGS) else titles[:min(4, maximum)]
+        current = [t for t in st.session_state[order_key] if t in tracks]
+        if current != st.session_state[order_key]:
+            st.session_state[order_key] = current
+        if st.button("Add preview to mix", disabled=preview in current or len(current) >= maximum):
+            st.session_state[order_key] = current + [preview]
+        chosen = st.multiselect("Mix order", titles, max_selections=maximum, key=order_key,
                                 help="Remove tracks with × and add them in the order you want.")
         count = len(chosen)
-        st.caption("The mix follows your selection from left to right. Previewing a track does not change this order.")
+        st.caption("Tracks play from left to right. Listening alone does not change your mix.")
     else:
-        count = st.slider("Tracks", 2, maximum, min(4, maximum), key="count_" + playlist)
+        count = st.slider("Tracks", 2, maximum, min(4, maximum), key="count_" + group)
         chosen = []
         st.caption("Each mix draws a random selection without repeats.")
-    a, b = st.columns(2)
-    seconds = a.slider("Seconds per track", 5, 30, 15, 5, key="auto_length")
-    fade = b.slider("Crossfade (seconds)", 0.0, 2.0, 1.0, 0.5, key="auto_fade")
+    whole = False
+    if group in (EVERYTHING, SONGS):
+        whole = st.toggle("Use entire tracks", value=True, key="whole_" + group)
+        if whole:
+            st.caption("Uses the full available audio for each selection, up to 20 minutes total. Short clips stay short.")
+    seconds = None if whole else st.slider("Seconds per track", 5, 30, 15, 5, key="auto_length")
+    fade = st.slider("Crossfade (seconds)", 0.0, 2.0, 1.0, 0.5, key="auto_fade")
     if count < 2:
         st.info("Select at least two tracks to mix.")
         return
-    duration = count * seconds - (count - 1) * fade
-    st.caption(f"Estimated duration · {duration:g} seconds")
-    settings = (playlist, mode, tuple(chosen), count, seconds, fade)
+    if chosen and all(tracks[t][3] for t in chosen):
+        duration = sum(min(seconds or 9999, tracks[t][3]) for t in chosen) - (count-1)*fade
+        st.caption(f"Estimated duration · {round(duration)//60}:{round(duration)%60:02d}")
+    settings = (group, mode, tuple(chosen), count, seconds, fade,
+                tuple(f.file_id for f in uploads) if group == EVERYTHING else ())
     if st.button("Generate mashup", type="primary"):
         order = chosen or random.sample(titles, count)
         try:
             with st.spinner("Mixing tracks…"):
-                result = mix(load_tracks([tracks[t][0] for t in order], library), seconds, fade)
-        except (OSError, KeyError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError):
-            st.error("Could not create this mix. Try fewer tracks or check the FFmpeg installation.")
+                result = mix([track_file(tracks[t]) for t in order], seconds, fade)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        except (OSError, KeyError, zipfile.BadZipFile, subprocess.SubprocessError):
+            st.error("Could not create the mix. Try fewer tracks or shorter excerpts.")
             return
         st.session_state["auto_mix"] = (settings, order, result)
     saved = st.session_state.get("auto_mix")
     if saved and saved[0] == settings:
         _, order, result = saved
-        st.write(" → ".join(order))
+        st.text(" → ".join(order))
         st.audio(result, format="audio/mpeg")
         st.download_button("Download mashup MP3", result, "Mashup.mp3",
                            "audio/mpeg", on_click="ignore")
-        if playlist == PIANO:
-            with st.expander("Track sources"):
-                for i, title in enumerate(order):
-                    st.markdown(f"{i+1}. [{title}]({tracks[title][1]})")
+        with st.expander("Track sources"):
+            for title in order:
+                url = tracks[title][2]
+                if url:
+                    st.markdown(f"[{title}]({url}) · {tracks[title][4]}")
+                else:
+                    st.text(f"{title} · {tracks[title][4]}")
 
 
 def main():
