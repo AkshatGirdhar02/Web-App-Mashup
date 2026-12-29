@@ -1,7 +1,10 @@
 from pathlib import Path
 import subprocess
 import tempfile
-from urllib.parse import quote_plus
+import io
+import json
+import random
+import zipfile
 
 FORMATS = {"mp3": "mp3", "wav": "wav", "flac": "flac", "m4a": "mov",
            "mp4": "mov", "mov": "mov", "ogg": "ogg", "webm": "matroska"}
@@ -46,18 +49,66 @@ def mix(files, seconds, fade):
         return output.read_bytes()
 
 
+LIBRARY = Path(__file__).with_name("goldberg.zip")
+
+
+def load_tracks(keys):
+    tracks = []
+    with zipfile.ZipFile(LIBRARY) as archive:
+        for key in keys:
+            clip = io.BytesIO(archive.read(key + ".mp3"))
+            clip.name = key + ".mp3"
+            clip.size = clip.getbuffer().nbytes
+            tracks.append(clip)
+    return tracks
+
+
+def automatic_tab(st):
+    st.subheader("Bach · Goldberg Variations")
+    try:
+        with zipfile.ZipFile(LIBRARY) as archive:
+            sources = json.loads(archive.read("sources.json"))
+    except (OSError, KeyError, ValueError, zipfile.BadZipFile):
+        st.error("The piano library is unavailable. You can still use Upload & mix.")
+        return
+    st.write(f"Shuffle {len(sources)} piano excerpts performed by Kimiko Ishizaka. Each mix uses a fresh selection without repeats.")
+    a, b, c = st.columns(3)
+    count = a.slider("Tracks", 2, min(12, len(sources)), 4, key="auto_count")
+    seconds = b.slider("Seconds per track", 5, 30, 15, 5, key="auto_length")
+    fade = c.slider("Crossfade (seconds)", 0.0, 2.0, 1.0, 0.5, key="auto_fade")
+    duration = count * seconds - (count - 1) * fade
+    st.caption(f"Estimated duration · {duration:g} seconds")
+    settings = (count, seconds, fade)
+    if st.button("Generate mashup", type="primary"):
+        keys = random.sample(list(sources), count)
+        try:
+            with st.spinner("Mixing piano excerpts…"):
+                result = mix(load_tracks(keys), seconds, fade)
+        except (OSError, KeyError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError):
+            st.error("Could not create this mix. Try fewer tracks or check the FFmpeg installation.")
+            return
+        st.session_state["auto_mix"] = (settings, keys, result)
+    saved = st.session_state.get("auto_mix")
+    if saved and saved[0] == settings:
+        _, keys, result = saved
+        st.audio(result, format="audio/mpeg")
+        st.download_button("Download mashup MP3", result, "Goldberg-mashup.mp3",
+                           "audio/mpeg", on_click="ignore")
+        with st.expander("Track list and sources"):
+            for i, key in enumerate(keys):
+                title = "Aria" if key == "0" else f"Variation {key}"
+                st.markdown(f"{i+1}. [{title}]({sources[key]})")
+    st.caption("J. S. Bach, BWV 988 · [Open Goldberg Variations](https://commons.wikimedia.org/wiki/Category:Audio_files_of_the_Open_Goldberg_Variations) · [CC0](https://creativecommons.org/publicdomain/zero/1.0/)")
+
+
 def main():
     import streamlit as st
 
     st.set_page_config(page_title="Mashup Studio", page_icon="🎧")
     st.title("Mashup Studio")
-    search, upload = st.tabs(["Search by singer", "Upload & mix"])
-    with search:
-        singer = st.text_input("Singer or artist", placeholder="Enter an artist name").strip()
-        if singer:
-            st.link_button("Search on YouTube",
-                           "https://www.youtube.com/results?search_query=" + quote_plus(singer))
-        st.caption("Search opens on YouTube. To make a mashup, go to Upload & mix and select your own files.")
+    automatic, upload = st.tabs(["Automatic mashup", "Upload & mix"])
+    with automatic:
+        automatic_tab(st)
 
     with upload:
         st.write("Choose 2–12 audio or video files you have permission to use. The mix follows the order shown below.")
